@@ -1,0 +1,8 @@
+allowBuilds:
+  '@prisma/client': true
+  '@prisma/engines': false
+  bcrypt: false
+  esbuild: false
+  fsevents: true
+  nodemon: false
+  prisma: false

@@ -1,0 +1,207 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+enum Role {
+  ADMIN
+  TECHNICIAN
+}
+
+enum RobotStatus {
+  ONLINE
+  OFFLINE
+  MISSION
+  MAINTENANCE
+}
+
+enum DetectionType {
+  BODY
+  FLAME
+  GAS_THRESHOLD
+  STRUCTURAL_ALERT
+}
+
+enum CommandSource {
+  APP
+  REMOTE
+}
+
+enum CommandType {
+  MOVE
+  STOP
+  SET_SPEED
+  MONITORING_ON
+  MONITORING_OFF
+  MICROWAVE_ON
+  MICROWAVE_OFF
+  PUMP_ON
+  PUMP_OFF
+  LIGHT_TOGGLE
+  CAMERA_MODE
+  NOZZLE_AIM
+}
+
+// ─── Users ────────────────────────────────────────────────────────────────────
+
+model User {
+  id          String       @id @default(uuid())
+  email       String       @unique
+  password    String
+  name        String
+  role        Role         @default(TECHNICIAN)
+  isActive    Boolean      @default(true)
+  fcmToken    String?
+  assignments Assignment[]
+  operations  Operation[]
+  activeRobots Robot[]     @relation("ActiveOperator")
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+}
+
+// ─── Robots ───────────────────────────────────────────────────────────────────
+
+model Robot {
+  id               String      @id @default(uuid())
+  name             String
+  mqttTopic        String      @unique
+  status           RobotStatus @default(OFFLINE)
+  isActive         Boolean     @default(true)
+  decommissionedAt DateTime?   // set when admin retires the robot
+  activeOperatorId String?
+  activeOperator   User?       @relation("ActiveOperator", fields: [activeOperatorId], references: [id])
+  assignments      Assignment[]
+  operations       Operation[]
+  sensorReadings   SensorReading[]
+  commandLogs      CommandLog[]
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+}
+
+// ─── Assignments ──────────────────────────────────────────────────────────────
+// many-to-many: one tech can monitor many robots
+//               one robot can be monitored by many techs
+// but only ONE tech holds activeOperatorId at a time (enforced in API)
+
+model Assignment {
+  id      String @id @default(uuid())
+  user    User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId  String
+  robot   Robot  @relation(fields: [robotId], references: [id], onDelete: Cascade)
+  robotId String
+  createdAt DateTime @default(now())
+
+  @@unique([userId, robotId])
+}
+
+// ─── Operations ───────────────────────────────────────────────────────────────
+
+model Operation {
+  id           String    @id @default(uuid())
+  robot        Robot     @relation(fields: [robotId], references: [id])
+  robotId      String
+  technician   User      @relation(fields: [technicianId], references: [id])
+  technicianId String
+  startedAt    DateTime  @default(now())
+  endedAt      DateTime?
+
+  // outcome metrics — incremented live by Go bridge
+  totalBodiesDetected   Int     @default(0)
+  totalStructuralAlerts Int     @default(0)
+  peakGasLevel          Float?
+  gasThresholdBreached  Boolean @default(false)
+  pumpActivations       Int     @default(0)
+  pumpRuntimeSeconds    Int     @default(0)
+
+  // post-mission
+  recordingUrl String?
+  notes        String?
+
+  detectionEvents DetectionEvent[]
+}
+
+// ─── Detection Events ─────────────────────────────────────────────────────────
+// discrete events during an operation with exact timestamp and GPS
+// different from SensorReading booleans which are for continuous charts
+
+model DetectionEvent {
+  id          String        @id @default(uuid())
+  operation   Operation     @relation(fields: [operationId], references: [id], onDelete: Cascade)
+  operationId String
+  type        DetectionType
+  detectedAt  DateTime      @default(now())
+  lat         Float?
+  lng         Float?
+  confidence  Float?
+  notes       String?
+}
+
+// ─── Command Log ──────────────────────────────────────────────────────────────
+// audit trail of every command sent to the robot
+// from app OR physical remote via ESP32 UART bridge
+
+model CommandLog {
+  id           String        @id @default(uuid())
+  robot        Robot         @relation(fields: [robotId], references: [id], onDelete: Cascade)
+  robotId      String
+  source       CommandSource
+  type         CommandType
+  payload      Json?
+  sentAt       DateTime      @default(now())
+  acknowledged Boolean       @default(false)
+}
+
+// ─── Sensor Readings ──────────────────────────────────────────────────────────
+// TimescaleDB hypertable — written every ~1s by Go MQTT bridge
+// composite PK (time + robotId) is the standard hypertable pattern
+// Redis holds latest snapshot for live dashboard — this holds full history
+
+model SensorReading {
+  time    DateTime @default(now())
+  robotId String
+  robot   Robot    @relation(fields: [robotId], references: [id], onDelete: Cascade)
+
+  // ── Environmental ──────────────────────────────────────────────────────────
+  gas      Float?    // ppm — MQ-9
+  temp     Float?    // celsius
+  humidity Float?    // percentage 0-100
+  flame    Boolean?
+  rain     Boolean?
+
+  // ── GPS ────────────────────────────────────────────────────────────────────
+  // query time range → reconstruct full mission path
+  lat Float?
+  lng Float?
+
+  // ── MPU6050 ────────────────────────────────────────────────────────────────
+  accelX    Float?
+  accelY    Float?
+  accelZ    Float?
+  gyroX     Float?
+  gyroY     Float?
+  gyroZ     Float?
+  vibration Float?   // sqrt(x²+y²+z²) computed on OPi5 before sending
+
+  // ── Mobility — history needed for motor health degradation curves ──────────
+  speedLeft         Float?   // RPM left encoder
+  speedRight        Float?   // RPM right encoder
+  motorCurrentLeft  Float?   // amps — if motor driver exposes it
+  motorCurrentRight Float?   // amps — if motor driver exposes it
+
+  // ── Power and resources — history for battery/water degradation curves ─────
+  battery    Float?   // percentage 0-100
+  waterLevel Float?   // percentage 0-100
+
+  // ── Body detection boolean — for continuous timeline charts ────────────────
+  // discrete events → DetectionEvent model
+  // this field → charting "was body detected at this second"
+  bodyDetected Boolean?
+
+  @@id([time, robotId])
+}
