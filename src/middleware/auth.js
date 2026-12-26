@@ -1,7 +1,8 @@
 const jwt = require('jsonwebtoken')
+const authService = require('../services/auth.service')
 
 const auth = (requiredRole = null) => {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     const authHeader = req.headers.authorization
 
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -11,6 +12,14 @@ const auth = (requiredRole = null) => {
     const token = authHeader.split(' ')[1]
 
     try {
+      // check blacklist first — cheap Redis lookup before the
+      // more expensive JWT verify, and it must happen regardless
+      // of whether the token signature is still valid
+      const revoked = await authService.isTokenRevoked(token)
+      if (revoked) {
+        return res.status(401).json({ error: 'Token has been revoked' })
+      }
+
       const decoded = jwt.verify(token, process.env.JWT_SECRET)
       req.user = decoded
 
